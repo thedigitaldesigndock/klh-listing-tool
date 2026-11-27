@@ -25,7 +25,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -37,7 +37,13 @@ from dashboard.catalog import build_catalog
 from dashboard.custom_mugs import register_custom_mugs_routes
 from dashboard.cron_health import register_cron_health_routes
 from dashboard.team_review import register_team_review_routes
-from dashboard.workflow import register_workflow_routes
+from dashboard.workflow import (
+    TRAY_COOKIE,
+    new_tray_id,
+    register_workflow_routes,
+    tray_dirs,
+    tray_id_from_request,
+)
 
 
 STATIC_DIR    = Path(__file__).resolve().parent / "static"
@@ -102,7 +108,7 @@ def create_app() -> FastAPI:
     _static_version = _compute_static_version()
 
     @app.get("/", include_in_schema=False)
-    def index() -> HTMLResponse:
+    def index(request: Request) -> HTMLResponse:
         """Serve the SPA shell with cache-busting versioned asset URLs.
 
         Send no-cache on the HTML itself so browsers always fetch a
@@ -115,7 +121,7 @@ def create_app() -> FastAPI:
         v = _static_version
         html = html.replace("/static/style.css", f"/static/style.css?v={v}")
         html = html.replace("/static/app.js",    f"/static/app.js?v={v}")
-        return HTMLResponse(
+        resp = HTMLResponse(
             html,
             headers={
                 "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -123,6 +129,20 @@ def create_app() -> FastAPI:
                 "Expires":       "0",
             },
         )
+        # Give this browser its own scan tray (see dashboard.workflow).
+        # Only the page load hands one out, never an API call, so a page
+        # that was already open keeps its current folders until reloaded
+        # and parallel API calls can't race each other into two trays.
+        if tray_id_from_request(request) is None:
+            resp.set_cookie(
+                TRAY_COOKIE,
+                new_tray_id(),
+                max_age=400 * 24 * 3600,   # browsers cap cookies at 400 days
+                path="/",
+                httponly=True,
+                samesite="lax",
+            )
+        return resp
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -192,7 +212,7 @@ def create_app() -> FastAPI:
         return FileResponse(resolved, media_type="image/jpeg")
 
     @app.get("/api/config")
-    def api_config() -> JSONResponse:
+    def api_config(request: Request) -> JSONResponse:
         """
         Return ONE/ and TWO/ paths with existence flags so the dashboard
         can show a red banner if the folders are missing.
@@ -212,8 +232,9 @@ def create_app() -> FastAPI:
                 status_code=500,
             )
 
-        one_path = cfg.paths.picture_dir   # "ONE" = picture_dir in config
-        two_path = cfg.paths.card_dir      # "TWO" = card_dir in config
+        tray = tray_dirs(cfg, request)
+        one_path = tray.picture_dir   # "ONE" = picture_dir in config
+        two_path = tray.card_dir      # "TWO" = card_dir in config
 
         def _info(p: Path) -> dict[str, Any]:
             return {

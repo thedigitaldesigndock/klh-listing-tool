@@ -38,12 +38,14 @@ Design notes
 
 from __future__ import annotations
 
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 import io
+import re
+import secrets
 import zipfile
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
@@ -144,6 +146,68 @@ def _report_to_dict(report: matcher.MatchReport) -> dict:
         "unknown_format":      [_image_file_to_dict(f) for f in report.unknown_format],
         "suggestions":         [_suggestion_to_dict(s) for s in report.suggestions],
     }
+
+
+# --------------------------------------------------------------------------- #
+# Per-browser scan trays
+# --------------------------------------------------------------------------- #
+#
+# Kim and Nicky both list from this dashboard, sometimes at the same
+# moment. With one shared ONE/TWO folder, one person's "Clear" (or a
+# tidy-up delete of files they did not recognise) removed the other's
+# scans mid-batch and their List failed with "no picture ... matching
+# pair_key" (27 Nov 2026: 41 failed listings in one evening).
+#
+# Each browser now gets its own tray: a random id in the `klh_tray`
+# cookie, handed out when the page itself (GET /) is loaded. Its scans
+# live in <picture_dir>/trays/<id>, <card_dir>/trays/<id> and its
+# rendered mockups in <mockups_dir>/trays/<id>. A request with no tray
+# cookie (a page left open from before this change, a script, the
+# tests) keeps using the plain configured folders, exactly as before.
+# The folder scanners only look at files, so the trays/ subfolder is
+# invisible to that legacy shared tray and survives its "Clear".
+
+TRAY_COOKIE = "klh_tray"
+TRAYS_SUBDIR = "trays"
+_TRAY_ID_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def new_tray_id() -> str:
+    """A fresh random tray id (16 hex chars)."""
+    return secrets.token_hex(8)
+
+
+def tray_id_from_request(request: Request) -> Optional[str]:
+    """The caller's tray id, or None if the cookie is absent/malformed.
+
+    The strict pattern matters: the id becomes a folder name, so
+    nothing but 16 hex characters is ever accepted.
+    """
+    raw = request.cookies.get(TRAY_COOKIE) or ""
+    return raw if _TRAY_ID_RE.fullmatch(raw) else None
+
+
+@dataclass(frozen=True)
+class TrayDirs:
+    picture_dir: Path
+    card_dir: Path
+    mockups_dir: Path
+
+
+def tray_dirs(cfg: Any, request: Request) -> TrayDirs:
+    """Resolve the ONE / TWO / mockups folders for this caller."""
+    tid = tray_id_from_request(request)
+    if tid is None:
+        return TrayDirs(cfg.paths.picture_dir, cfg.paths.card_dir,
+                        cfg.paths.mockups_dir)
+    dirs = TrayDirs(
+        cfg.paths.picture_dir / TRAYS_SUBDIR / tid,
+        cfg.paths.card_dir / TRAYS_SUBDIR / tid,
+        cfg.paths.mockups_dir / TRAYS_SUBDIR / tid,
+    )
+    for d in (dirs.picture_dir, dirs.card_dir, dirs.mockups_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    return dirs
 
 
 def _find_file_for_pair_key(directory: Path, pair_key: str) -> Optional[Path]:
@@ -421,7 +485,7 @@ def register_workflow_routes(app: FastAPI) -> None:
     """Attach /api/match, /api/mockup, /api/mockup-image, /api/preview, /api/list."""
 
     @app.get("/api/match")
-    def api_match() -> JSONResponse:
+    def api_match(request: Request) -> JSONResponse:
         """
         Scan the configured ONE/ + TWO/ folders and return a pairing
         report. Returns 500 if ~/.klh/config.yaml is missing or the
@@ -435,8 +499,9 @@ def register_workflow_routes(app: FastAPI) -> None:
                 status_code=500,
             )
 
-        picture_dir = cfg.paths.picture_dir
-        card_dir    = cfg.paths.card_dir
+        tray = tray_dirs(cfg, request)
+        picture_dir = tray.picture_dir
+        card_dir    = tray.card_dir
         if not picture_dir or not picture_dir.exists():
             return JSONResponse(
                 {"ok": False, "error": f"picture_dir missing: {picture_dir}"},
@@ -474,12 +539,13 @@ def register_workflow_routes(app: FastAPI) -> None:
         except pcfg.ConfigError as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-        picture_path = _find_file_for_pair_key(cfg.paths.picture_dir, req.pair_key)
-        card_path    = _find_file_for_pair_key(cfg.paths.card_dir, req.pair_key)
+        tray = tray_dirs(cfg, request)
+        picture_path = _find_file_for_pair_key(tray.picture_dir, req.pair_key)
+        card_path    = _find_file_for_pair_key(tray.card_dir, req.pair_key)
         if picture_path is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"no picture in {cfg.paths.picture_dir} matching "
+                detail=f"no picture in {tray.picture_dir} matching "
                        f"pair_key={req.pair_key!r}",
             )
 
@@ -498,7 +564,7 @@ def register_workflow_routes(app: FastAPI) -> None:
                     detail=f"ruler composite failed: {e}",
                 )
             out_name = _mockup_filename(req.product_key, req.pair_key)
-            out_path = cfg.paths.mockups_dir / out_name
+            out_path = tray.mockups_dir / out_name
             out_path.parent.mkdir(parents=True, exist_ok=True)
             img.save(out_path, "JPEG", quality=90, optimize=True)
             return JSONResponse({
@@ -611,7 +677,7 @@ def register_workflow_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=500, detail=f"composite failed: {e}")
 
         out_name = _mockup_filename(req.product_key, req.pair_key)
-        out_path = cfg.paths.mockups_dir / out_name
+        out_path = tray.mockups_dir / out_name
         compositor.save_mockup(img, out_path, spec)
 
         return JSONResponse({
@@ -630,7 +696,7 @@ def register_workflow_routes(app: FastAPI) -> None:
         })
 
     @app.get("/api/mockup-image/{filename}")
-    def api_mockup_image(filename: str) -> FileResponse:
+    def api_mockup_image(filename: str, request: Request) -> FileResponse:
         """
         Serve a rendered mockup back to the browser.
 
@@ -646,7 +712,7 @@ def register_workflow_routes(app: FastAPI) -> None:
         except pcfg.ConfigError as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-        mockups_dir = cfg.paths.mockups_dir
+        mockups_dir = tray_dirs(cfg, request).mockups_dir
         target = mockups_dir / filename
         try:
             resolved = target.resolve(strict=True)
@@ -665,7 +731,7 @@ def register_workflow_routes(app: FastAPI) -> None:
         )
 
     @app.get("/api/scan-image/{filename}")
-    def api_scan_image(filename: str) -> FileResponse:
+    def api_scan_image(filename: str, request: Request) -> FileResponse:
         """
         Serve a raw scan from picture_dir back to the browser.
 
@@ -683,7 +749,7 @@ def register_workflow_routes(app: FastAPI) -> None:
         except pcfg.ConfigError as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-        picture_dir = cfg.paths.picture_dir
+        picture_dir = tray_dirs(cfg, request).picture_dir
         target = picture_dir / filename
         try:
             resolved = target.resolve(strict=True)
@@ -704,7 +770,7 @@ def register_workflow_routes(app: FastAPI) -> None:
         return FileResponse(resolved, media_type=media_type)
 
     @app.post("/api/download-mockups")
-    def api_download_mockups(req: DownloadMockupsRequest) -> StreamingResponse:
+    def api_download_mockups(req: DownloadMockupsRequest, request: Request) -> StreamingResponse:
         """
         Zip rendered mockups for the given pair_keys and stream the
         archive back. Files inside the zip use the pair_key as the
@@ -716,7 +782,7 @@ def register_workflow_routes(app: FastAPI) -> None:
         except pcfg.ConfigError as e:
             raise HTTPException(status_code=500, detail=str(e))
 
-        mockups_dir = cfg.paths.mockups_dir
+        mockups_dir = tray_dirs(cfg, request).mockups_dir
         buf = io.BytesIO()
         count = 0
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -813,13 +879,14 @@ def register_workflow_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=400, detail=str(e))
 
         # ---- Locate the picture/mockup to upload --------------------- #
+        tray = tray_dirs(cfg, request)
         picture_path = _find_file_for_pair_key(
-            cfg.paths.picture_dir, req.pair_key
+            tray.picture_dir, req.pair_key
         )
         if picture_path is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"no picture in {cfg.paths.picture_dir} matching "
+                detail=f"no picture in {tray.picture_dir} matching "
                        f"pair_key={req.pair_key!r}",
             )
 
@@ -838,7 +905,7 @@ def register_workflow_routes(app: FastAPI) -> None:
             mockup_name = req.mockup_filename or _mockup_filename(
                 req.product_key, req.pair_key
             )
-            mockup_path = cfg.paths.mockups_dir / mockup_name
+            mockup_path = tray.mockups_dir / mockup_name
             if not mockup_path.exists():
                 raise HTTPException(
                     status_code=404,
@@ -927,8 +994,8 @@ def register_workflow_routes(app: FastAPI) -> None:
     _SCAN_DIRS = {"one", "two"}
     _IMAGE_EXTS_UPLOAD = {".jpg", ".jpeg", ".png", ".webp"}
 
-    def _resolve_scan_dir(dir_name: str) -> Path:
-        """Return the configured Path for 'one' or 'two', or raise 400."""
+    def _resolve_scan_dir(dir_name: str, request: Request) -> Path:
+        """Return this caller's Path for 'one' or 'two', or raise 400."""
         if dir_name not in _SCAN_DIRS:
             raise HTTPException(status_code=400,
                                 detail=f"dir must be 'one' or 'two', got {dir_name!r}")
@@ -936,7 +1003,8 @@ def register_workflow_routes(app: FastAPI) -> None:
             cfg = pcfg.load()
         except pcfg.ConfigError as e:
             raise HTTPException(status_code=500, detail=str(e))
-        target = cfg.paths.picture_dir if dir_name == "one" else cfg.paths.card_dir
+        tray = tray_dirs(cfg, request)
+        target = tray.picture_dir if dir_name == "one" else tray.card_dir
         if not target:
             raise HTTPException(status_code=500,
                                 detail=f"no path configured for {dir_name}")
@@ -955,12 +1023,12 @@ def register_workflow_routes(app: FastAPI) -> None:
         return name.strip()
 
     @app.get("/api/scans/list")
-    def api_scans_list() -> JSONResponse:
+    def api_scans_list(request: Request) -> JSONResponse:
         """Return current files in ONE and TWO with size + mtime."""
         out = {"one": [], "two": []}
         for d in ("one", "two"):
             try:
-                directory = _resolve_scan_dir(d)
+                directory = _resolve_scan_dir(d, request)
             except HTTPException:
                 continue
             try:
@@ -986,6 +1054,7 @@ def register_workflow_routes(app: FastAPI) -> None:
 
     @app.post("/api/scans/upload")
     async def api_scans_upload(
+        request: Request,
         dir: str = Form(...),
         files: list[UploadFile] = File(...),
     ) -> JSONResponse:
@@ -995,7 +1064,7 @@ def register_workflow_routes(app: FastAPI) -> None:
         you'd handle a re-scan locally (drag the corrected file over the
         old one).
         """
-        target = _resolve_scan_dir(dir)
+        target = _resolve_scan_dir(dir, request)
         saved = []
         skipped = []
         for upload in files:
@@ -1029,9 +1098,9 @@ def register_workflow_routes(app: FastAPI) -> None:
         })
 
     @app.delete("/api/scans/file")
-    def api_scans_delete_file(dir: str, name: str) -> JSONResponse:
+    def api_scans_delete_file(dir: str, name: str, request: Request) -> JSONResponse:
         """Delete a single file from ONE or TWO."""
-        target = _resolve_scan_dir(dir)
+        target = _resolve_scan_dir(dir, request)
         fname = _safe_scan_name(name)
         path = target / fname
         try:
@@ -1047,7 +1116,7 @@ def register_workflow_routes(app: FastAPI) -> None:
         return JSONResponse({"ok": True, "deleted": fname})
 
     @app.delete("/api/scans/clear")
-    def api_scans_clear(dir: str) -> JSONResponse:
+    def api_scans_clear(dir: str, request: Request) -> JSONResponse:
         """
         Delete ALL image files in ONE, TWO, or both. dir='all' clears
         both folders. Use after a successful 'List all' to tidy up.
@@ -1059,7 +1128,7 @@ def register_workflow_routes(app: FastAPI) -> None:
                                     detail=f"dir must be 'one', 'two', or 'all', got {dir!r}")
         deleted = 0
         for d in targets:
-            directory = _resolve_scan_dir(d)
+            directory = _resolve_scan_dir(d, request)
             for p in directory.iterdir():
                 if p.is_file() and p.suffix.lower() in _IMAGE_EXTS_UPLOAD:
                     try:

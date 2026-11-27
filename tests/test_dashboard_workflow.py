@@ -787,3 +787,153 @@ def test_list_missing_picture_404(client, klh_config, monkeypatch):
         },
     )
     assert r.status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# Per-browser scan trays (two people listing at the same time)
+# --------------------------------------------------------------------------- #
+
+def _jpg_bytes(color=(255, 128, 64)) -> bytes:
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=color).save(buf, "JPEG", quality=80)
+    return buf.getvalue()
+
+
+def _browser(klh_config) -> TestClient:
+    """A TestClient that has loaded the page, so it holds a tray cookie."""
+    from dashboard.app import create_app
+    c = TestClient(create_app())
+    r = c.get("/")
+    assert r.status_code == 200
+    assert c.cookies.get("klh_tray"), "page load should hand out a tray cookie"
+    return c
+
+
+def _upload(c: TestClient, dir_name: str, name: str) -> None:
+    r = c.post(
+        "/api/scans/upload",
+        data={"dir": dir_name},
+        files=[("files", (name, _jpg_bytes(), "image/jpeg"))],
+    )
+    assert r.status_code == 200, r.text
+    assert [s["name"] for s in r.json()["saved"]] == [name]
+
+
+def _names(c: TestClient, dir_name: str) -> list[str]:
+    return [e["name"] for e in c.get("/api/scans/list").json()[dir_name]]
+
+
+def test_page_load_keeps_an_existing_tray(klh_config):
+    c = _browser(klh_config)
+    first = c.cookies.get("klh_tray")
+    c.get("/")
+    assert c.cookies.get("klh_tray") == first
+
+
+def test_two_browsers_have_separate_trays(klh_config, monkeypatch):
+    """
+    27 Nov 2026: Kim and a second lister shared one ONE/TWO folder. Each
+    'Clear' wiped the other's scans and their List failed with
+    "no picture ... matching pair_key". Each browser now has its own tray.
+    """
+    captured = _fake_trading_setup(monkeypatch)
+    kim, nicky = _browser(klh_config), _browser(klh_config)
+    assert kim.cookies.get("klh_tray") != nicky.cookies.get("klh_tray")
+
+    fry = "Stephen Fry_Fry & Laurie_TV (1).jpg"
+    rosenbaum = "Michael Rosenbaum_Lex Smallville_TV.jpg"
+    _upload(kim, "one", fry)
+    _upload(nicky, "one", rosenbaum)
+    _upload(nicky, "two", rosenbaum)
+
+    # Neither sees the other's scans, in the tray or in the match rows.
+    assert _names(kim, "one") == [fry]
+    assert _names(nicky, "one") == [rosenbaum]
+    assert _names(kim, "two") == []
+    kim_keys = [f["pair_key"] for f in kim.get("/api/match").json()["unmatched_pictures"]]
+    assert kim_keys == ["Stephen Fry_Fry & Laurie_TV_1"]
+    assert nicky.get("/api/match").json()["totals"]["matched"] == 1
+
+    # Nor can one fetch or delete the other's scan by name.
+    assert kim.get(f"/api/scan-image/{rosenbaum}").status_code == 404
+    assert kim.delete("/api/scans/file",
+                      params={"dir": "one", "name": rosenbaum}).status_code == 404
+
+    # Nicky clears everything — the exact move that broke Kim's batch.
+    assert nicky.delete("/api/scans/clear", params={"dir": "all"}).json()["deleted"] == 2
+    assert _names(nicky, "one") == []
+    assert _names(kim, "one") == [fry]
+
+    r = kim.post("/api/list", json={
+        "product_key": "photo_10x8",
+        "pair_key": "Stephen Fry_Fry & Laurie_TV_1",
+        "price_gbp": 19.99,
+    })
+    assert r.status_code == 200, r.text
+    assert len(captured["uploads"]) == 1
+    assert captured["uploads"][0].name == fry
+    assert "trays" in captured["uploads"][0].parts
+
+
+def test_page_without_tray_cookie_keeps_the_shared_folders(client, klh_config):
+    """
+    A page left open from before the change (no cookie yet) carries on
+    with the plain configured folders, and its Clear cannot reach into
+    anyone's tray.
+    """
+    kim = _browser(klh_config)
+    _upload(kim, "one", "Stephen Fry_Blackadder_TV.jpg")
+
+    _upload(client, "one", "Joe Root_England_Cricket.jpg")
+    assert (klh_config["picture_dir"] / "Joe Root_England_Cricket.jpg").is_file()
+    assert _names(client, "one") == ["Joe Root_England_Cricket.jpg"]
+    assert client.get("/api/match").json()["totals"]["pictures"] == 1
+
+    assert client.delete("/api/scans/clear", params={"dir": "all"}).json()["deleted"] == 1
+    assert _names(kim, "one") == ["Stephen Fry_Blackadder_TV.jpg"]
+
+
+@pytest.mark.parametrize("bad", ["../../etc", "ABCDEF0123456789", "abc", "0123456789abcdef0"])
+def test_malformed_tray_cookie_is_ignored(klh_config, bad):
+    """Only 16 lowercase hex chars ever become a folder name."""
+    from dashboard.app import create_app
+    c = TestClient(create_app(), cookies={"klh_tray": bad})
+    _upload(c, "one", "Joe Root_England_Cricket.jpg")
+    assert (klh_config["picture_dir"] / "Joe Root_England_Cricket.jpg").is_file()
+    assert not (klh_config["picture_dir"] / "trays").exists()
+
+
+def test_mockups_are_per_tray(klh_config, monkeypatch):
+    """Same file name in two trays must not share one rendered mockup."""
+    from PIL import Image
+
+    def fake_load_spec(template_id):
+        class _Spec:
+            slots = {}
+        return _Spec()
+
+    def fake_composite(spec, **kw):
+        return Image.new("RGB", (8, 8), color=(1, 2, 3))
+
+    def fake_save_mockup(img, out_path, spec):
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        img.save(out_path, "JPEG")
+
+    monkeypatch.setattr(pcomp, "load_spec", fake_load_spec)
+    monkeypatch.setattr(pcomp, "composite", fake_composite)
+    monkeypatch.setattr(pcomp, "save_mockup", fake_save_mockup)
+
+    kim, nicky = _browser(klh_config), _browser(klh_config)
+    name = "Stephen Fry_Blackadder_TV.jpg"
+    _upload(kim, "one", name)
+    _upload(kim, "two", name)
+
+    r = kim.post("/api/mockup", json={"product_key": "a4_mount_a",
+                                      "pair_key": "Stephen Fry_Blackadder_TV"})
+    assert r.status_code == 200, r.text
+    url = r.json()["mockup_url"]
+    assert kim.get(url).status_code == 200
+    assert nicky.get(url).status_code == 404
+    assert not any(p.is_file() for p in klh_config["mockups_dir"].iterdir())

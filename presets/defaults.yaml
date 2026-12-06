@@ -24,7 +24,11 @@ marketplace:
 seller_profiles:
   payment_profile_id:  "226381763024"   # "eBay Managed Payments"
   return_profile_id:   "226381757024"   # "30 days"
-  shipping_profile_id: "226588406024"   # "UK 2nd/T48/T24/SP"
+  # 6 Dec 2026: Pete moved every listing onto the paid-postage policy
+  # below and deleted "UK 2nd/T48/T24/SP" (226588406024). eBay then
+  # refused every new listing with "invalid postage policy" until
+  # this ID was changed to match. A deleted policy ID never comes back.
+  shipping_profile_id: "254513244024"   # "Flat: UK_RoyalMailNextDay £3.50, 1 working day"
 
 listing:
   listing_type: FixedPriceItem
@@ -46,9 +50,8 @@ vat_percent: 20.0
 shipping:
   type: Flat
   services:
-    - service: UK_RoyalMailSecondClassStandard
-      cost: 0.00
-      free: true
+    - service: UK_RoyalMailNextDay
+      cost: 3.50
       priority: 1
     - service: UK_RoyalMailSpecialDeliveryNextDay
       cost: 9.95

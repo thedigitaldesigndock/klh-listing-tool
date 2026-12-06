@@ -101,7 +101,7 @@ def test_seller_profiles_block_rendered():
     assert sp.findtext("e:SellerReturnProfile/e:ReturnProfileID",
                       namespaces=NS_MAP) == "226381757024"
     assert sp.findtext("e:SellerShippingProfile/e:ShippingProfileID",
-                      namespaces=NS_MAP) == "226588406024"
+                      namespaces=NS_MAP) == "254513244024"
 
 
 def test_picture_details_rendered_in_order():

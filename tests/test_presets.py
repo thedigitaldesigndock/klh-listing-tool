@@ -335,7 +335,7 @@ def test_build_listing_shape():
     assert listing["marketplace"]["site"] == "EBAY_GB"
     assert listing["listing"]["listing_duration"] == "GTC"
     assert any(
-        s["service"] == "UK_RoyalMailSecondClassStandard"
+        s["service"] == "UK_RoyalMailNextDay"
         for s in listing["shipping"]["services"]
     )
     assert listing["return_policy"]["returns_accepted"] is True
@@ -417,7 +417,7 @@ def test_build_listing_includes_seller_profiles():
     sp = listing["seller_profiles"]
     assert sp["payment_profile_id"]  == "226381763024"
     assert sp["return_profile_id"]   == "226381757024"
-    assert sp["shipping_profile_id"] == "226588406024"
+    assert sp["shipping_profile_id"] == "254513244024"
 
 
 def test_build_listing_has_postal_code():
